@@ -22,17 +22,41 @@ struct State {
     revision: u32,
     error: Option<String>,
 }
+/// What a poll reads from disk (/proc, the pacman database, the test folder on /mnt/Data).
+#[derive(Clone, Default)]
+struct Probe {
+    running: Option<Running>,
+    version: String,
+    has_notes: bool,
+    has_start: bool,
+}
+fn probe() -> Probe {
+    Probe {
+        running: scan(),
+        version: version(),
+        has_notes: last_run().is_some(),
+        has_start: test_dir().join("start.sh").is_file(),
+    }
+}
+/// Runs blocking file-system work off the single runtime thread, so a slow or sleeping
+/// disk never stalls D-Bus replies or the watcher registration.
+async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
 impl State {
-    fn refresh(&mut self) {
-        self.running = scan();
-        settle_pending(&self.running, &mut self.pending);
-        self.menu = model::menu(
+    fn menu_for(&self, probe: &Probe) -> model::Item {
+        model::menu(
             &self.running,
             self.pending.map(|p| p.0),
-            &version(),
-            last_run().is_some(),
-            test_dir().join("start.sh").is_file(),
-        );
+            &probe.version,
+            probe.has_notes,
+            probe.has_start,
+        )
+    }
+    fn refresh(&mut self, probe: &Probe) {
+        self.running = probe.running.clone();
+        settle_pending(&self.running, &mut self.pending);
+        self.menu = self.menu_for(probe);
         self.append_error();
     }
     fn append_error(&mut self) {
@@ -291,6 +315,7 @@ async fn publish(
 ) -> zbus::Result<()> {
     // The desktop's colours (palette files, maybe a portal call) are read only when asked.
     let colors = if read_colors { Some(icon::colors(connection).await) } else { None };
+    let probe = off_runtime(probe).await.unwrap_or_default();
     let mut s = state.lock().await;
     let before = s.menu.clone();
     let old_status = s.status();
@@ -299,22 +324,24 @@ async fn publish(
     if let Some(colors) = colors {
         s.colors = colors;
     }
-    s.refresh();
+    s.refresh(&probe);
     if let Some(action) = action {
         let running = s.running.clone();
         if let Action::Language(index) = action {
             s.error = i18n::set_language(index).err().map(|error|
                 trf("Could not save language: {0}", &[&error.to_string()]));
         } else {
-            execute(action, &running, &mut s.pending);
+            // Starting, stopping and opening read the test folder too: off the runtime.
+            let pending = s.pending;
+            s.pending = off_runtime(move || {
+                let mut pending = pending;
+                execute(action, &running, &mut pending);
+                pending
+            })
+            .await
+            .unwrap_or(pending);
         }
-        s.menu = model::menu(
-            &s.running,
-            s.pending.map(|p| p.0),
-            &version(),
-            last_run().is_some(),
-            test_dir().join("start.sh").is_file(),
-        );
+        s.menu = s.menu_for(&probe);
     }
     s.append_error();
     let changed = before != s.menu;
@@ -356,7 +383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         revision: 1,
         error: None,
     };
-    initial.refresh();
+    initial.refresh(&off_runtime(probe).await.unwrap_or_default());
     let state = Arc::new(Mutex::new(initial));
     let (tx, mut rx) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()?
@@ -414,6 +441,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(flavor = "current_thread")]
+    async fn disk_work_runs_off_the_runtime_thread() {
+        let runtime = std::thread::current().id();
+        let worker = off_runtime(|| std::thread::current().id()).await.unwrap();
+        assert_ne!(runtime, worker);
+    }
     #[test]
     fn dbus_layout_signature_depth_and_properties() {
         let menu = model::menu(&None, None, "", false, true);
