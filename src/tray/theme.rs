@@ -66,7 +66,8 @@ impl ThemeWatch {
     }
 }
 
-/// Sends `()` whenever the portal reports an appearance change (colour scheme, accent).
+/// Sends `()` whenever the portal reports an appearance change (colour scheme, accent) or
+/// the portal service (re)appears on the bus.
 /// False when the signal could not be subscribed: then the caller reads on a timer.
 pub async fn portal_changes(connection: zbus::Connection, tx: mpsc::Sender<()>) -> bool {
     use futures_util::StreamExt;
@@ -82,6 +83,19 @@ pub async fn portal_changes(connection: zbus::Connection, tx: mpsc::Sender<()>) 
     else {
         return false;
     };
+    // A portal starting after us (slow activation at login) sends no SettingChanged, and the
+    // first read may have timed out meanwhile: its appearance asks for a read too.
+    if let Ok(mut portal) = crate::watch::NameWatch::new(&connection, "org.freedesktop.portal.Desktop").await {
+        portal.owner().await;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            loop {
+                if portal.next().await.is_some() && tx.send(()).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
     tokio::spawn(async move {
         while stream.next().await.is_some() {
             if tx.send(()).await.is_err() {
@@ -122,6 +136,37 @@ mod tests {
         assert!(!watch.changed());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(watch.changed(), "file gone");
+    }
+
+    /// A portal that starts after the tray (slow activation at login) sends no SettingChanged:
+    /// its appearance must still trigger a fresh read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_portal_that_starts_later_triggers_a_read() {
+        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let mut address = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(daemon.stdout.take().unwrap()),
+            &mut address,
+        )
+        .unwrap();
+        let connect = || async {
+            zbus::connection::Builder::address(address.trim()).unwrap().build().await.unwrap()
+        };
+        let tray = connect().await;
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(portal_changes(tray, tx).await);
+        let portal = connect().await;
+        portal.request_name("org.freedesktop.portal.Desktop").await.unwrap();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await;
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        assert!(matches!(read, Ok(Some(()))), "no read after the portal appeared");
     }
 
     #[test]

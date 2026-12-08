@@ -307,6 +307,28 @@ impl Tray {
     #[zbus(signal)]
     async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
+type PendingState = Option<(Pending, std::time::Instant)>;
+/// Runs a menu action. Its blocking parts (starting, stopping, the test folder, saving the
+/// language) run off the runtime thread.
+async fn apply_action<F>(state: &Shared, action: Action, run: F)
+where
+    F: FnOnce(Action, Option<Running>, PendingState) -> PendingState + Send + 'static,
+{
+    if let Action::Language(index) = action {
+        let error = off_runtime(move || i18n::set_language(index).err().map(|e| e.to_string()))
+            .await
+            .flatten();
+        state.lock().await.error = error.map(|error| trf("Could not save language: {0}", &[&error]));
+        return;
+    }
+    // The state lock is not held while the action runs: D-Bus handlers keep answering.
+    let (running, pending) = {
+        let s = state.lock().await;
+        (s.running.clone(), s.pending)
+    };
+    let pending = off_runtime(move || run(action, running, pending)).await.unwrap_or(pending);
+    state.lock().await.pending = pending;
+}
 async fn publish(
     connection: &Connection,
     state: &Shared,
@@ -325,22 +347,16 @@ async fn publish(
         s.colors = colors;
     }
     s.refresh(&probe);
+    drop(s);
     if let Some(action) = action {
-        let running = s.running.clone();
-        if let Action::Language(index) = action {
-            s.error = i18n::set_language(index).err().map(|error|
-                trf("Could not save language: {0}", &[&error.to_string()]));
-        } else {
-            // Starting, stopping and opening read the test folder too: off the runtime.
-            let pending = s.pending;
-            s.pending = off_runtime(move || {
-                let mut pending = pending;
-                execute(action, &running, &mut pending);
-                pending
-            })
-            .await
-            .unwrap_or(pending);
-        }
+        apply_action(state, action, |action, running, mut pending| {
+            execute(action, &running, &mut pending);
+            pending
+        })
+        .await;
+    }
+    let mut s = state.lock().await;
+    if action.is_some() {
         s.menu = s.menu_for(&probe);
     }
     s.append_error();
@@ -441,6 +457,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// D-Bus handlers lock the state: a slow action must not hold that lock meanwhile.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_action_does_not_hold_the_state() {
+        let state = Arc::new(Mutex::new(State {
+            colors: icon::choose(None, None),
+            running: None,
+            pending: None,
+            menu: model::menu(&None, None, "", false, true),
+            revision: 1,
+            error: None,
+        }));
+        let action = tokio::spawn({
+            let state = state.clone();
+            async move {
+                apply_action(&state, Action::OpenFolder, |_, _, pending| {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    pending
+                })
+                .await;
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let free = tokio::time::timeout(std::time::Duration::from_millis(100), state.lock()).await.is_ok();
+        action.await.unwrap();
+        assert!(free, "the state stayed locked during the action");
+    }
     #[tokio::test(flavor = "current_thread")]
     async fn disk_work_runs_off_the_runtime_thread() {
         let runtime = std::thread::current().id();
