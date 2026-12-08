@@ -14,10 +14,12 @@ use std::time::{Duration, Instant};
 use cosmic::app::{Core, Task};
 use cosmic::applet::cosmic_panel_config::PanelAnchor;
 use cosmic::applet::{menu_button, padded_control};
+use cosmic::iced::futures::SinkExt;
+use cosmic::iced::futures::channel::mpsc;
 use cosmic::iced::platform_specific::shell::wayland::commands::popup::destroy_popup;
 use cosmic::iced::widget::container as iced_container;
 use cosmic::iced::widget::text as iced_text;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Rectangle, Subscription, window};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Rectangle, Subscription, stream, window};
 use cosmic::widget::rectangle_tracker::{
     RectangleTracker, RectangleUpdate, rectangle_tracker_subscription,
 };
@@ -88,12 +90,84 @@ const SHOT_APP: AppInfo = AppInfo::new(APP_ID, "Maprisma Control");
 static AUTOSIZE_ID: LazyLock<Id> = LazyLock::new(|| Id::new("maprisma-autosize"));
 static NOTE_ID: LazyLock<Id> = LazyLock::new(Id::unique);
 
+const WINDOW_BUS: &str = "com.maprisma.Control.Window";
+
+static WINDOW_ACTION: LazyLock<tokio::sync::watch::Sender<Option<bool>>> =
+    LazyLock::new(|| tokio::sync::watch::channel(None).0);
+
+struct WindowControl;
+
+#[zbus::interface(name = "com.maprisma.Control.Window")]
+impl WindowControl {
+    fn close(&self) {
+        let _ = WINDOW_ACTION.send_replace(Some(false));
+    }
+    fn show(&self) {
+        let _ = WINDOW_ACTION.send_replace(Some(true));
+    }
+}
+
+async fn close_running_window(bus: &str) {
+    if let Ok(connection) = zbus::Connection::session().await {
+        let _ = connection
+            .call_method(Some(bus), "/Window", Some("com.maprisma.Control.Window"), "Close", &())
+            .await;
+    }
+}
+
+/// Toggles the resizable standalone `--window` instance from the COSMIC panel icon.
+fn toggle_window() {
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|p| p.exists())
+        .or_else(|| std::env::args_os().next().map(std::path::PathBuf::from));
+    let Some(exe) = exe else { return };
+    if let Ok(mut child) = std::process::Command::new(exe)
+        .arg("--window")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn main() -> cosmic::iced::Result {
     if std::env::args().any(|arg| arg == "--window") {
+        let runtime = tokio::runtime::Runtime::new().expect("window D-Bus runtime");
+        let connection = runtime.block_on(async {
+            let c = zbus::connection::Builder::session()?
+                .serve_at("/Window", WindowControl)?
+                .build()
+                .await?;
+            c.request_name_with_flags(WINDOW_BUS, zbus::fdo::RequestNameFlags::DoNotQueue.into())
+                .await?;
+            Ok::<_, zbus::Error>(c)
+        });
+        let _connection = match connection {
+            Ok(c) => c,
+            Err(zbus::Error::NameTaken) => {
+                runtime.block_on(close_running_window(WINDOW_BUS));
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("Window unavailable: {e}");
+                return Ok(());
+            }
+        };
         let (width, height) = window_start_size();
         cosmic::app::run::<Control>(
-            cosmic::app::Settings::default().default_font(look::default_font())
-                .size(cosmic::iced::Size::new(width, height)), true)
+            cosmic::app::Settings::default()
+                .default_font(look::default_font())
+                .size(cosmic::iced::Size::new(width, height))
+                .resizable(Some(8.0))
+                .transparent(false)
+                .is_daemon(false),
+            true,
+        )
     } else {
         look::keep_fonts();
         cosmic::applet::run::<Control>(false)
@@ -231,6 +305,8 @@ enum Message {
     Escape(window::Id),
     SaveSize,
     TogglePopup,
+    Quit,
+    Show,
     CloseRequested(window::Id),
     Rectangle(RectangleUpdate<u32>),
     Start,
@@ -830,7 +906,28 @@ impl cosmic::Application for Control {
         } else {
             Subscription::none()
         };
+        let close = if self.standalone {
+            Subscription::run_with("window-close", |_| {
+                stream::channel(1, |mut output: mpsc::Sender<Message>| async move {
+                    let mut rx = WINDOW_ACTION.subscribe();
+                    loop {
+                        let action = *rx.borrow_and_update();
+                        if let Some(show) = action {
+                            let _ = output
+                                .send(if show { Message::Show } else { Message::Quit })
+                                .await;
+                        }
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            })
+        } else {
+            Subscription::none()
+        };
         Subscription::batch(vec![
+            close,
             rectangle_tracker_subscription(0).map(|update| Message::Rectangle(update.1)),
             cosmic::iced::time::every(every).map(|_| Message::Tick),
             // F12 (no modifiers) in the popup or window; Esc closes the innermost thing (esc_step).
@@ -1011,41 +1108,26 @@ impl cosmic::Application for Control {
                 }
                 return shot_task;
             }
+            Message::Quit => {
+                self.save_size(true);
+                return cosmic::iced::exit();
+            }
+            Message::Show => {
+                if let Some(id) = self.core.main_window_id() {
+                    return Task::batch([
+                        window::set_mode(id, window::Mode::Windowed),
+                        window::gain_focus(id),
+                    ]);
+                }
+            }
             Message::TogglePopup => {
+                if self.standalone {
+                    return Task::none();
+                }
                 if self.popup.is_some() {
                     return self.close_popup();
                 }
-                self.refresh();
-                self.version = version();
-                return cosmic::surface::surface_task(cosmic::surface::action::app_popup(
-                    |_| Default::default(),
-                    |app: &mut Self| {
-                        let id = window::Id::unique();
-                        app.popup = Some(id);
-                        let mut settings = app.core.applet.get_popup_settings(
-                            app.core.main_window_id().unwrap(),
-                            id,
-                            None,
-                            None,
-                            None,
-                        );
-                        let Rectangle {
-                            x,
-                            y,
-                            width,
-                            height,
-                        } = app.rectangle;
-                        settings.positioner.anchor_rect = Rectangle::<i32> {
-                            x: x.max(1.0) as i32,
-                            y: y.max(1.0) as i32,
-                            width: width.max(1.0) as i32,
-                            height: height.max(1.0) as i32,
-                        };
-                        settings.positioner.size = None;
-                        settings
-                    },
-                    None,
-                ));
+                toggle_window();
             }
             Message::Start | Message::StartRecorded | Message::Stop | Message::StartOrStop => {
                 self.refresh();
