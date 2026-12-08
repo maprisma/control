@@ -1,5 +1,6 @@
 mod model;
 mod watch;
+mod theme;
 use maprisma_applet::*;
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, mpsc};
@@ -343,7 +344,7 @@ async fn publish(
     }
     Ok(())
 }
-/// Polls between two reads of the desktop's colours (5 × 2 s).
+/// Without the portal signal: polls between two reads of the desktop's colours (5 × 2 s).
 const COLORS_EVERY: u32 = 5;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -385,14 +386,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(watch::keep_registered(connection.clone(), "com.maprisma.Control.Tray"));
     let mut poll = tokio::time::interval(POLL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Process scan every POLL as before; the icon colours follow a theme change every
-    // COLORS_EVERY polls (and on every menu action) instead of every poll.
+    // Process scan every POLL. The icon colours are read again only when the theme files'
+    // stamps change (a stat each poll) or the portal signals an appearance change; without
+    // that signal, also every COLORS_EVERY polls as before.
+    let mut theme = theme::ThemeWatch::new(theme::theme_paths(maprisma_kit::look::desktop()));
+    let (portal_tx, mut portal_rx) = mpsc::channel(4);
+    let portal_signal = theme::portal_changes(connection.clone(), portal_tx).await;
     let mut polls = 0u32;
     loop {
         tokio::select! {
             _=poll.tick()=> {
-                publish(&connection, &state, None, polls % COLORS_EVERY == 0).await?;
+                let read_colors = polls == 0
+                    || theme.changed()
+                    || (!portal_signal && polls % COLORS_EVERY == 0);
+                publish(&connection, &state, None, read_colors).await?;
                 polls = polls.wrapping_add(1);
+            }
+            Some(()) = portal_rx.recv() => {
+                while portal_rx.try_recv().is_ok() {}
+                publish(&connection, &state, None, true).await?;
             }
             Some(action)=rx.recv()=> { publish(&connection, &state, Some(action), true).await?; }
         }
