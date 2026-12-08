@@ -32,7 +32,8 @@ pub fn setting(key: &str) -> Option<String> {
 }
 fn setting_at(path: &std::path::Path, key: &str) -> Option<String> {
     let prefix = format!("{key}=");
-    std::fs::read_to_string(path).ok().and_then(|s| {
+    // Read again only after the file changed: this runs on every tick and for every `tr`.
+    crate::stamp::cached_text(path).and_then(|s| {
         s.lines().filter_map(|line| line.strip_prefix(prefix.as_str()).map(str::to_owned)).last()
     })
 }

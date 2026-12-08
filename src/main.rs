@@ -331,6 +331,7 @@ enum Message {
     ToggleCorners,
     ToggleSkin,
     Update(update_ui::UpdateMsg),
+    LookRefreshed(bool),
 }
 
 impl Control {
@@ -349,17 +350,17 @@ impl Control {
         self.screenshot_key = i18n::setting("screenshot_key").as_deref() != Some("false");
         let corners = corners::normalize(&i18n::setting("corners").unwrap_or_default()).to_string();
         let skin = skin::normalize_skin(&i18n::setting(skin::SKIN_KEY).unwrap_or_default()).to_string();
-        let mut restyle = corners != self.corners || skin != self.skin;
+        let restyle = corners != self.corners || skin != self.skin;
         self.corners = corners;
         self.skin = skin;
         corners::set_current(&self.corners);
-        // The desktop's colours and corners (Maprisma Theme can change them any time);
-        // look::refresh re-reads at most every 5 s.
-        restyle |= look::refresh();
+        // The desktop's colours and corners (Maprisma Theme can change them any time): checked
+        // off the UI thread when due (at most every 5 s), answered by LookRefreshed.
+        let look = look::refresh_task(Message::LookRefreshed);
         if restyle && self.standalone {
-            return skin::apply_window_theme(&self.skin, &self.corners);
+            return Task::batch([skin::apply_window_theme(&self.skin, &self.corners), look]);
         }
-        Task::none()
+        look
     }
 
     // F12 may take the open popup, or the window of `--window`; not the panel button.
@@ -992,6 +993,11 @@ impl cosmic::Application for Control {
             Message::Tick => {
                 self.refresh();
                 return self.read_look();
+            }
+            Message::LookRefreshed(changed) => {
+                if changed && self.standalone {
+                    return skin::apply_window_theme(&self.skin, &self.corners);
+                }
             }
             Message::Escape(id) => {
                 let shown = self.shot_target(id);
