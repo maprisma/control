@@ -3266,6 +3266,7 @@ dependencies = [
 name = "maprisma-applet"
 version = "0.3.2"
 dependencies = [
+ "futures-util",
  "libc",
  "libcosmic",
  "maprisma-kit",

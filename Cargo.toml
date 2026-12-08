@@ -11,6 +11,7 @@ path = "src/tray/main.rs"
 
 [dependencies]
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 libc = "0.2"
 resvg = "=0.45.1"
@@ -27,3 +28,4 @@ features = ["applet", "applet-token", "dbus-config", "multi-window", "tokio", "w
 
 [profile.release]
 lto = "thin"
+strip = true

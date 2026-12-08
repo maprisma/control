@@ -1,6 +1,7 @@
 mod model;
+mod watch;
 use maprisma_applet::*;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{Mutex, mpsc};
 use zbus::{
     Connection,
@@ -285,14 +286,18 @@ async fn publish(
     connection: &Connection,
     state: &Shared,
     action: Option<Action>,
+    read_colors: bool,
 ) -> zbus::Result<()> {
-    let colors = icon::colors(connection).await;
+    // The desktop's colours (palette files, maybe a portal call) are read only when asked.
+    let colors = if read_colors { Some(icon::colors(connection).await) } else { None };
     let mut s = state.lock().await;
     let before = s.menu.clone();
     let old_status = s.status();
     let old_tooltip = s.tooltip();
     let old_icon = (s.running.is_some(), s.colors);
-    s.colors = colors;
+    if let Some(colors) = colors {
+        s.colors = colors;
+    }
     s.refresh();
     if let Some(action) = action {
         let running = s.running.clone();
@@ -338,7 +343,9 @@ async fn publish(
     }
     Ok(())
 }
-#[tokio::main]
+/// Polls between two reads of the desktop's colours (5 × 2 s).
+const COLORS_EVERY: u32 = 5;
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut initial = State {
         colors: icon::choose(None, None),
@@ -373,54 +380,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if connection.request_name_with_flags("com.maprisma.Control.Tray", zbus::fdo::RequestNameFlags::DoNotQueue.into()).await.is_err() {
         return Ok(());
     }
-    // Checking the unique owner also handles Plasma starting after us and watcher restarts.
-    let watcher_connection = connection.clone();
-    tokio::spawn(async move {
-        let mut registered = String::new();
-        loop {
-            let dbus = zbus::fdo::DBusProxy::new(&watcher_connection).await;
-            let owner = match dbus {
-                Ok(p) => p
-                    .get_name_owner("org.kde.StatusNotifierWatcher".try_into().unwrap())
-                    .await
-                    .ok()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default(),
-                Err(_) => String::new(),
-            };
-            if owner.is_empty() {
-                registered.clear();
-            } else if owner != registered {
-                if let Ok(proxy) = zbus::Proxy::new(
-                    &watcher_connection,
-                    owner.as_str(),
-                    "/StatusNotifierWatcher",
-                    "org.kde.StatusNotifierWatcher",
-                )
-                .await
-                {
-                    if proxy
-                        .call::<_, _, ()>(
-                            "RegisterStatusNotifierItem",
-                            &("com.maprisma.Control.Tray",),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        registered = owner;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
+    // Registers now and again whenever a StatusNotifierWatcher appears (Plasma starting after
+    // us, panel or shell restarts), driven by NameOwnerChanged instead of polling.
+    tokio::spawn(watch::keep_registered(connection.clone(), "com.maprisma.Control.Tray"));
     let mut poll = tokio::time::interval(POLL);
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Process scan every POLL as before; the icon colours follow a theme change every
+    // COLORS_EVERY polls (and on every menu action) instead of every poll.
+    let mut polls = 0u32;
     loop {
         tokio::select! {
             _=poll.tick()=> {
-                publish(&connection, &state, None).await?;
+                publish(&connection, &state, None, polls % COLORS_EVERY == 0).await?;
+                polls = polls.wrapping_add(1);
             }
-            Some(action)=rx.recv()=> { publish(&connection, &state, Some(action)).await?; }
+            Some(action)=rx.recv()=> { publish(&connection, &state, Some(action), true).await?; }
         }
     }
 }
