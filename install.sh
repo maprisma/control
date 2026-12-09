@@ -41,9 +41,12 @@ echo "Installed. Add “Maprisma Control” in COSMIC Settings › Desktop › P
 
 autostart="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
 mkdir -p "$autostart"
+# A tray the user hid (Maprisma Settings › Bar adds Hidden=true) stays hidden.
+hidden=0; grep -qsx Hidden=true "$autostart/com.maprisma.Control.Tray.desktop" && hidden=1
 {
     cat data/com.maprisma.Control.Tray.desktop
     printf 'Exec=%s\n' "$(desktop_exec "$bin/maprisma-control-tray")"
+    if (( hidden )); then echo Hidden=true; fi
 } > "$autostart/com.maprisma.Control.Tray.desktop"
 # Only the tray itself (its command line starts with it), only the user's own.
 tray_pattern="^$bin/maprisma-control-tray( |\$)"

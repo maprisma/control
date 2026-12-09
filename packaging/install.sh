@@ -61,12 +61,18 @@ read_receipt() {
     done < "$receipt_root/.install-receipt"
     [[ $count == 7 ]]
 }
+# A file's receipt hash ($1 its name). The tray's autostart entry is hashed without the
+# Hidden=true line that Maprisma Settings' Bar page adds or removes to hide or show the tray.
+owned_hash() {
+    if [[ $1 == tray-desktop ]]; then { grep -vx 'Hidden=true' -- "$2" || true; } | sha256sum | cut -d' ' -f1
+    else sha256sum -- "$2" | cut -d' ' -f1; fi
+}
 matches() {
     local i=$1 name=${names[$1]} path=${paths[$1]}
     if [[ ${links[$name]+yes} ]]; then
         [[ -L $path && $(readlink -- "$path") == "${links[$name]}" ]]
     else
-        [[ -f $path && ! -L $path && $(sha256sum -- "$path" | cut -d' ' -f1) == "${hashes[$name]}" ]]
+        [[ -f $path && ! -L $path && $(owned_hash "$name" "$path") == "${hashes[$name]}" ]]
     fi
 }
 # No writes at all until architecture, loader, and dependencies have passed.
@@ -204,7 +210,7 @@ validate_journal() {
                     entry=$journal/backup/$i
                     exists "$entry" || continue
                     if [[ $i -ge 2 ]]; then
-                        [[ $(sha256sum -- "$entry" | cut -d' ' -f1) == "${hashes[${names[$i]}]}" ]] || exit 1
+                        [[ $(owned_hash "${names[$i]}" "$entry") == "${hashes[${names[$i]}]}" ]] || exit 1
                     fi
                 done
             ) || return 1
@@ -346,14 +352,17 @@ for spec in '5 maprisma-applet' '6 maprisma-control-tray'; do
     read -r i binary <<< "$spec"
     if [[ $i == 5 ]]; then template="$src/share/applications/$id.desktop"
     else template="$src/share/autostart/com.maprisma.Control.Tray.desktop"; fi
-    { sed '/^Exec=/d' "$template"; printf 'Exec=%s\n' "$(desktop_exec "$folder/$binary")"; } > "$journal/outer/$i"
+    { sed '/^Exec=/d' "$template"; printf 'Exec=%s\n' "$(desktop_exec "$folder/$binary")"
+        # A tray the user hid stays hidden.
+        if [[ $i == 6 && -f ${paths[6]} ]] && grep -qx 'Hidden=true' -- "${paths[6]}"; then echo 'Hidden=true'; fi
+    } > "$journal/outer/$i"
 done
 for i in "${!names[@]}"; do
     if [[ $i -lt 2 ]]; then
         printf '%s\tlink\t%s\n' "${names[$i]}" "$(readlink "$journal/outer/$i")"
     else
         chmod 644 "$journal/outer/$i"
-        printf '%s\t%s\n' "${names[$i]}" "$(sha256sum "$journal/outer/$i" | cut -d' ' -f1)"
+        printf '%s\t%s\n' "${names[$i]}" "$(owned_hash "${names[$i]}" "$journal/outer/$i")"
     fi
     if exists "${paths[$i]}"; then cp -a -- "${paths[$i]}" "$journal/backup/$i"; fi
 done > "$journal/new/.install-receipt"
@@ -379,7 +388,8 @@ touch "$journal/committed"
 stop_tray "$journal/old"
 discard_journal
 trap - EXIT
-if [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} && :${XDG_CURRENT_DESKTOP:-}: =~ :(KDE|Hyprland): ]]; then
+if [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} && :${XDG_CURRENT_DESKTOP:-}: =~ :(KDE|Hyprland): ]] &&
+    ! grep -qsx Hidden=true -- "${paths[6]}"; then
     setsid -f "$folder/maprisma-control-tray" </dev/null >/dev/null 2>&1 9>&- || true
     sleep 1
     [[ -n $(tray_pids "$folder") ]] || echo 'Could not start tray or tray exited; it will start at login.' >&2
