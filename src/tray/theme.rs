@@ -85,7 +85,7 @@ pub async fn portal_changes(connection: zbus::Connection, tx: mpsc::Sender<()>) 
     };
     // A portal starting after us (slow activation at login) sends no SettingChanged, and the
     // first read may have timed out meanwhile: its appearance asks for a read too.
-    if let Ok(mut portal) = crate::watch::NameWatch::new(&connection, "org.freedesktop.portal.Desktop").await {
+    if let Ok(mut portal) = maprisma_kit_tray::watch::NameWatch::new(&connection, "org.freedesktop.portal.Desktop").await {
         portal.owner().await;
         let tx = tx.clone();
         tokio::spawn(async move {
