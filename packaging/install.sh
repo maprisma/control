@@ -61,18 +61,31 @@ read_receipt() {
     done < "$receipt_root/.install-receipt"
     [[ $count == 7 ]]
 }
-# A file's receipt hash ($1 its name). The tray's autostart entry is hashed without the
-# Hidden=true line that Maprisma Settings' Bar page adds or removes to hide or show the tray.
+# A file's receipt hash ($1 its name). The tray's autostart entry is hashed without one
+# Hidden=true line in either place it is put to hide the tray: the last line (this installer)
+# or the line right after [Desktop Entry] (Maprisma Settings' Bar page). Byte-exact; a file with
+# a NUL byte or any other change keeps its raw hash (and so mismatches).
 owned_hash() {
-    if [[ $1 == tray-desktop ]]; then { grep -vx 'Hidden=true' -- "$2" || true; } | sha256sum | cut -d' ' -f1
-    else sha256sum -- "$2" | cut -d' ' -f1; fi
+    local size
+    if [[ $1 == tray-desktop && -f $2 ]] && size=$(stat -c %s -- "$2") && (( size >= 13 )) &&
+        LC_ALL=C tr -d '\000' < "$2" | cmp -s -- "$2" -; then
+        if tail -c 13 -- "$2" | cmp -s - <(printf '\nHidden=true\n'); then
+            head -c $((size - 12)) -- "$2" | sha256sum | cut -d' ' -f1
+            return
+        fi
+        if head -c 28 -- "$2" | cmp -s - <(printf '[Desktop Entry]\nHidden=true\n'); then
+            { head -c 16 -- "$2"; tail -c +29 -- "$2"; } | sha256sum | cut -d' ' -f1
+            return
+        fi
+    fi
+    sha256sum -- "$2" | cut -d' ' -f1
 }
 matches() {
-    local i=$1 name=${names[$1]} path=${paths[$1]}
+    local i=$1 name=${names[$1]} path=${paths[$1]} hash
     if [[ ${links[$name]+yes} ]]; then
         [[ -L $path && $(readlink -- "$path") == "${links[$name]}" ]]
     else
-        [[ -f $path && ! -L $path && $(owned_hash "$name" "$path") == "${hashes[$name]}" ]]
+        [[ -f $path && ! -L $path ]] && hash=$(owned_hash "$name" "$path") && [[ $hash == "${hashes[$name]}" ]]
     fi
 }
 # No writes at all until architecture, loader, and dependencies have passed.
@@ -210,7 +223,8 @@ validate_journal() {
                     entry=$journal/backup/$i
                     exists "$entry" || continue
                     if [[ $i -ge 2 ]]; then
-                        [[ $(owned_hash "${names[$i]}" "$entry") == "${hashes[${names[$i]}]}" ]] || exit 1
+                        hash=$(owned_hash "${names[$i]}" "$entry") || exit 1
+                        [[ $hash == "${hashes[${names[$i]}]}" ]] || exit 1
                     fi
                 done
             ) || return 1
@@ -362,7 +376,8 @@ for i in "${!names[@]}"; do
         printf '%s\tlink\t%s\n' "${names[$i]}" "$(readlink "$journal/outer/$i")"
     else
         chmod 644 "$journal/outer/$i"
-        printf '%s\t%s\n' "${names[$i]}" "$(owned_hash "${names[$i]}" "$journal/outer/$i")"
+        hash=$(owned_hash "${names[$i]}" "$journal/outer/$i")
+        printf '%s\t%s\n' "${names[$i]}" "$hash"
     fi
     if exists "${paths[$i]}"; then cp -a -- "${paths[$i]}" "$journal/backup/$i"; fi
 done > "$journal/new/.install-receipt"

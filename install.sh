@@ -56,6 +56,7 @@ if pgrep -u "$(id -u)" -f "$tray_pattern" >/dev/null 2>&1; then
         pgrep -u "$(id -u)" -f "$tray_pattern" >/dev/null 2>&1 || break
         sleep 0.1
     done
-    setsid -f "$bin/maprisma-control-tray" >/dev/null 2>&1 < /dev/null || true
+    # A hidden tray is stopped but not started again.
+    if (( ! hidden )); then setsid -f "$bin/maprisma-control-tray" >/dev/null 2>&1 < /dev/null || true; fi
 fi
 echo "Installed KDE tray; it will start at the next Plasma or Hyprland login."
