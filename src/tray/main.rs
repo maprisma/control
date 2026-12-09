@@ -30,13 +30,61 @@ struct Probe {
     has_notes: bool,
     has_start: bool,
 }
-fn probe() -> Probe {
-    Probe {
-        running: scan(),
-        version: version(),
-        has_notes: last_run().is_some(),
-        has_start: test_dir().join("start.sh").is_file(),
-    }
+/// Walk all of /proc and read the test folder every this many polls (a second window, a
+/// new run's notes); while Maprisma isn't running every poll walks /proc, so a start shows
+/// within one poll.
+const FULL_SCAN_EVERY: u32 = 5;
+/// What the last probe found, so an idle poll reads as little as possible.
+struct ProbeMemory {
+    polls: u32,
+    running: Option<Running>,
+    /// The pacman database folder's stamp (it changes when a package is added or removed)
+    /// and the version read then: the folder has well over a thousand entries.
+    version: Option<(theme::Stamp, String)>,
+    /// has_notes / has_start of the test folder, read again on full polls, after an action and
+    /// whenever Maprisma starts, stops or a recording begins or ends.
+    test_folder: Option<(bool, bool)>,
+}
+static MEMORY: std::sync::Mutex<ProbeMemory> =
+    std::sync::Mutex::new(ProbeMemory { polls: 0, running: None, version: None, test_folder: None });
+/// The cached version still holds: the database folder's stamp is the same (a missing folder
+/// stays missing) and the package entry it was read from is still there.
+fn version_holds(seen: &theme::Stamp, now: &theme::Stamp, version: &str, entry_exists: impl Fn(&str) -> bool) -> bool {
+    seen == now && (version.is_empty() || entry_exists(version))
+}
+/// The test folder must be read again: a full poll, or Maprisma started, stopped or began or
+/// ended a recording (a session's notes are written while it runs).
+fn test_folder_stale(full: bool, before: &Option<Running>, now: &Option<Running>) -> bool {
+    full || before.is_some() != now.is_some()
+        || before.as_ref().and_then(|r| r.recording.as_ref()) != now.as_ref().and_then(|r| r.recording.as_ref())
+}
+/// [fresh]: after a menu action everything is read again at once.
+fn probe(fresh: bool) -> Probe {
+    let mut memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let full = fresh || memory.polls % FULL_SCAN_EVERY == 0;
+    memory.polls = memory.polls.wrapping_add(1);
+    let running = rescan(&memory.running, full);
+    let reread_tests = test_folder_stale(full, &memory.running, &running);
+    memory.running = running.clone();
+    let stamp = theme::stamp(std::path::Path::new(PACMAN_DB));
+    let entry = |v: &str| std::path::Path::new(PACMAN_DB).join(format!("maprisma-bin-{v}")).is_dir();
+    let version = match &memory.version {
+        Some((seen, version)) if !fresh && version_holds(seen, &stamp, version, entry) => version.clone(),
+        _ => {
+            let version = version();
+            memory.version = Some((stamp, version.clone()));
+            version
+        }
+    };
+    let (has_notes, has_start) = match memory.test_folder {
+        Some(known) if !reread_tests => known,
+        _ => {
+            let read = (last_run().is_some(), test_dir().join("start.sh").is_file());
+            memory.test_folder = Some(read);
+            read
+        }
+    };
+    Probe { running, version, has_notes, has_start }
 }
 /// Runs blocking file-system work off the single runtime thread, so a slow or sleeping
 /// disk never stalls D-Bus replies or the watcher registration.
@@ -337,7 +385,8 @@ async fn publish(
 ) -> zbus::Result<()> {
     // The desktop's colours (palette files, maybe a portal call) are read only when asked.
     let colors = if read_colors { Some(icon::colors(connection).await) } else { None };
-    let probe = off_runtime(probe).await.unwrap_or_default();
+    let fresh = action.is_some();
+    let probe = off_runtime(move || probe(fresh)).await.unwrap_or_default();
     let mut s = state.lock().await;
     let before = s.menu.clone();
     let old_status = s.status();
@@ -399,7 +448,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         revision: 1,
         error: None,
     };
-    initial.refresh(&off_runtime(probe).await.unwrap_or_default());
+    initial.refresh(&off_runtime(|| probe(true)).await.unwrap_or_default());
     let state = Arc::new(Mutex::new(initial));
     let (tx, mut rx) = mpsc::unbounded_channel();
     let connection = zbus::connection::Builder::session()?
@@ -457,6 +506,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cached_version_holds_until_the_database_or_its_entry_changes() {
+        let a: theme::Stamp = Some((1, 4096, 10, 0));
+        let b: theme::Stamp = Some((1, 4096, 11, 0));
+        assert!(version_holds(&a, &a, "2.2-1", |_| true));
+        assert!(!version_holds(&a, &b, "2.2-1", |_| true), "folder changed");
+        // Same stamp, but the entry it came from is gone (an upgrade within one mtime tick).
+        assert!(!version_holds(&a, &a, "2.2-1", |_| false));
+        // Not installed: nothing to look for.
+        assert!(version_holds(&a, &a, "", |_| panic!("looked up")));
+        // No pacman database at all (not Arch): stays cached.
+        assert!(version_holds(&None, &None, "", |_| false));
+    }
+
+    #[test]
+    fn the_test_folder_is_read_again_when_a_session_starts_or_ends() {
+        let run = |rec: Option<&str>| Some(Running { pids: vec![1], since: 0, recording: rec.map(Into::into) });
+        assert!(!test_folder_stale(false, &run(None), &run(None)));
+        assert!(test_folder_stale(true, &run(None), &run(None)));
+        assert!(test_folder_stale(false, &run(None), &None), "stopped");
+        assert!(test_folder_stale(false, &None, &run(None)), "started");
+        assert!(test_folder_stale(false, &run(None), &run(Some("/r/a"))), "recording began");
+        assert!(test_folder_stale(false, &run(Some("/r/a")), &run(None)), "recording ended");
+        assert!(!test_folder_stale(false, &None, &None));
+    }
     /// D-Bus handlers lock the state: a slow action must not hold that lock meanwhile.
     #[tokio::test(flavor = "current_thread")]
     async fn a_slow_action_does_not_hold_the_state() {

@@ -253,6 +253,34 @@ pub fn scan() -> Option<Running> {
     })
 }
 
+/// `scan` for a poll that knows the last result: while every PID of [previous] is still a
+/// Maprisma of ours (comm and owner; its start time is not compared, a PID reused by another
+/// Maprisma is caught by the next full walk), only those are checked again (and their environ
+/// for a recording) instead of walking all of /proc. [full] forces the walk, to catch a
+/// Maprisma started meanwhile.
+pub fn rescan(previous: &Option<Running>, full: bool) -> Option<Running> {
+    rescan_with(previous, full, |pid| identity(pid).is_some(), record_dir, scan)
+}
+
+fn rescan_with(
+    previous: &Option<Running>,
+    full: bool,
+    alive: impl Fn(i32) -> bool,
+    recording: impl Fn(i32) -> Option<PathBuf>,
+    scan: impl FnOnce() -> Option<Running>,
+) -> Option<Running> {
+    match previous {
+        Some(prev) if !full && !prev.pids.is_empty() && prev.pids.iter().all(|pid| alive(*pid)) => {
+            Some(Running {
+                pids: prev.pids.clone(),
+                since: prev.since,
+                recording: prev.pids.iter().find_map(|pid| recording(*pid)),
+            })
+        }
+        _ => scan(),
+    }
+}
+
 /// Who process [pid] is: its start time (clock ticks since boot, /proc/pid/stat
 /// field 22) while it is still our Maprisma (its name and owner), else None.
 /// A PID the kernel gave to another process since has another start time.
@@ -328,8 +356,11 @@ fn last_run_in(dir: &Path) -> Option<PathBuf> {
         .max()
 }
 
+/// pacman's database of installed packages.
+pub const PACMAN_DB: &str = "/var/lib/pacman/local";
+
 pub fn version() -> String {
-    version_in(Path::new("/var/lib/pacman/local"))
+    version_in(Path::new(PACMAN_DB))
 }
 
 fn version_in(dir: &Path) -> String {
@@ -471,6 +502,27 @@ pub fn status_text(running: &Option<Running>, pending: Option<Pending>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rescan_checks_only_known_pids_until_a_full_walk_is_due() {
+        let prev = Some(Running { pids: vec![10, 11], since: 5, recording: None });
+        let walked = || Some(Running { pids: vec![99], since: 7, recording: None });
+        let rec = |pid| (pid == 11).then(|| PathBuf::from("/runs/a"));
+        // All still alive, no full walk due: no walk, recording re-read.
+        let quick = rescan_with(&prev, false, |_| true, rec, || panic!("walked /proc")).unwrap();
+        assert_eq!((quick.pids, quick.since, quick.recording), (vec![10, 11], 5, Some(PathBuf::from("/runs/a"))));
+        // One of them is gone: walk.
+        assert_eq!(rescan_with(&prev, false, |pid| pid == 10, rec, walked).unwrap().pids, vec![99]);
+        // A full walk is due: walk even though all are alive.
+        assert_eq!(rescan_with(&prev, true, |_| true, rec, walked).unwrap().pids, vec![99]);
+        // Nothing known: walk.
+        assert_eq!(rescan_with(&None, false, |_| true, rec, walked).unwrap().pids, vec![99]);
+        assert!(rescan_with(&None, false, |_| true, rec, || None).is_none());
+        // A known result without PIDs proves nothing: walk.
+        let empty = Some(Running { pids: vec![], since: 5, recording: None });
+        assert_eq!(rescan_with(&empty, false, |_| true, rec, walked).unwrap().pids, vec![99]);
+    }
+
     struct LaunchFixture(PathBuf);
     impl LaunchFixture {
         fn new() -> Self {
