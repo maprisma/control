@@ -7,7 +7,7 @@
 // a Maprisma started from the launcher or a terminal.
 
 use maprisma_applet::*;
-use maprisma_kit::{AppInfo, corners, look, shot, update, update_ui, window_size};
+use maprisma_kit::{AppInfo, corners, look, shot, skin, update, update_ui, window_size};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -349,7 +349,7 @@ impl Control {
     fn read_look(&mut self) -> Task<Message> {
         self.screenshot_key = i18n::setting("screenshot_key").as_deref() != Some("false");
         let corners = corners::normalize(&i18n::setting("corners").unwrap_or_default()).to_string();
-        let skin = skin::normalize_skin(&i18n::setting(skin::SKIN_KEY).unwrap_or_default()).to_string();
+        let skin = skin::normalize(&i18n::setting(skin::KEY).unwrap_or_default()).to_string();
         let restyle = corners != self.corners || skin != self.skin;
         self.corners = corners;
         self.skin = skin;
@@ -358,7 +358,7 @@ impl Control {
         // off the UI thread when due (at most every 5 s), answered by LookRefreshed.
         let look = look::refresh_task(Message::LookRefreshed);
         if restyle && self.standalone {
-            return Task::batch([skin::apply_window_theme(&self.skin, &self.corners), look]);
+            return Task::batch([skin::set_app_theme(&self.skin, &self.corners), look]);
         }
         look
     }
@@ -413,10 +413,10 @@ impl Control {
         let status_row = row![dot, dim(self.status_text())]
             .spacing(8)
             .align_y(Alignment::Center);
-        let status_el: Element<Message> = if skin::skin_style(&self.skin).is_some() {
+        let status_el: Element<Message> = if skin::style(&self.skin).is_some() {
             container(status_row)
                 .padding([2, 8])
-                .class(skin::pill_style(&self.skin))
+                .class(skin::pill(&self.skin))
                 .into()
         } else {
             status_row.into()
@@ -472,7 +472,7 @@ impl Control {
         let idle = self.pending.is_none();
         let running = self.running.is_some();
         let has_run = last_run().is_some();
-        let skinned = skin::skin_style(&self.skin).is_some();
+        let skinned = skin::style(&self.skin).is_some();
         let mut primary_actions = column![];
         if running {
             primary_actions = primary_actions
@@ -507,15 +507,15 @@ impl Control {
             let header_card = container(info)
                 .width(Length::Fill)
                 .padding([12, 14])
-                .class(skin::card_style(&self.skin));
+                .class(skin::card(&self.skin));
             let primary_card = container(primary_actions)
                 .width(Length::Fill)
                 .padding([4, 4])
-                .class(skin::sub_card_style(&self.skin));
+                .class(skin::sub_card(&self.skin));
             let secondary_card = container(secondary_actions)
                 .width(Length::Fill)
                 .padding([4, 4])
-                .class(skin::sub_card_style(&self.skin));
+                .class(skin::sub_card(&self.skin));
             column![header_card, primary_card, secondary_card]
                 .spacing(8)
                 .padding([10, 12, 10, 12])
@@ -593,14 +593,14 @@ impl Control {
             ]
             .spacing(2)
             .into(),
-            choice(skin::skin_label(&self.skin), self.skin_open, Message::ToggleSkin),
+            choice(skin::label(&self.skin, tr), self.skin_open, Message::ToggleSkin),
         ));
         if self.skin_open {
             for skin_id in skin::SKINS {
-                let name = skin::skin_label(skin_id);
+                let name = skin::label(skin_id, tr);
                 let label = if self.skin == skin_id { format!("✓ {name}") } else { name };
-                let row_inner: Element<Message> = if let Some(st) = skin::skin_style(skin_id) {
-                    row![skin::swatch(st.accent, 10.0), text::body(label)]
+                let row_inner: Element<Message> = if let Some(st) = skin::style(skin_id) {
+                    row![skin::swatch(st.accent, 10.0, skin::SwatchShape::Pill), text::body(label)]
                         .spacing(8)
                         .align_y(Alignment::Center)
                         .into()
@@ -712,8 +712,8 @@ impl Control {
             save_error_template: tr("The screenshot could not be saved: {0}"),
             note_error_template: tr("The note could not be saved: {0}"),
         };
-        let style = if skin::skin_style(&self.skin).is_some() {
-            skin::card_style(&self.skin)
+        let style = if skin::style(&self.skin).is_some() {
+            skin::card(&self.skin)
         } else {
             theme::Container::Card
         };
@@ -798,7 +798,7 @@ fn corner_theme_on(
     standalone: bool,
     desktop_look: bool,
 ) -> Option<cosmic::Theme> {
-    if !standalone || desktop_look || skin::skin_style(skin_setting).is_some() || corners::normalize(corners_setting) == "desktop" {
+    if !standalone || desktop_look || skin::style(skin_setting).is_some() || corners::normalize(corners_setting) == "desktop" {
         return None;
     }
     let mut custom = base.clone();
@@ -811,9 +811,9 @@ fn corner_theme_on(
 impl Control {
     fn follow_system_theme(&self, base: &cosmic::cosmic_theme::Theme) -> Task<Message> {
         let _ = corners::system_theme_update::<Message>(&self.corners, base, false);
-        if skin::skin_style(&self.skin).is_some() {
+        if skin::style(&self.skin).is_some() {
             return if self.standalone {
-                skin::apply_window_theme(&self.skin, &self.corners)
+                skin::set_app_theme(&self.skin, &self.corners)
             } else {
                 Task::none()
             };
@@ -870,7 +870,7 @@ impl cosmic::Application for Control {
             // The desktop's or skin's theme for the whole window (title bar too), see look.rs.
             Task::batch([
                 control.set_window_title(tr("Maprisma Control"), id),
-                skin::apply_window_theme(&control.skin, &control.corners),
+                skin::set_app_theme(&control.skin, &control.corners),
             ])
         } else { Task::none() };
         (control, Task::batch([look, task, update_check]))
@@ -996,7 +996,7 @@ impl cosmic::Application for Control {
             }
             Message::LookRefreshed(changed) => {
                 if changed && self.standalone {
-                    return skin::apply_window_theme(&self.skin, &self.corners);
+                    return skin::set_app_theme(&self.skin, &self.corners);
                 }
             }
             Message::Escape(id) => {
@@ -1094,9 +1094,9 @@ impl cosmic::Application for Control {
             }
             Message::Skin(choice) => {
                 self.skin_open = false;
-                let choice = skin::normalize_skin(&choice);
+                let choice = skin::normalize(&choice);
                 let value = (choice != "native").then_some(choice);
-                self.error = i18n::set_optional_setting(skin::SKIN_KEY, value).err().map(|error| error.to_string());
+                self.error = i18n::set_optional_setting(skin::KEY, value).err().map(|error| error.to_string());
                 return self.read_look();
             }
             Message::Rectangle(update) => match update {

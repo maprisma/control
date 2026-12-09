@@ -1,5 +1,4 @@
 pub mod i18n;
-pub mod skin;
 pub mod stamp;
 pub use i18n::{tr, trf, language_options};
 use std::os::unix::fs::MetadataExt;
