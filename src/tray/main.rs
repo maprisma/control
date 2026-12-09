@@ -2,8 +2,7 @@ mod model;
 mod theme;
 use maprisma_applet::*;
 use maprisma_kit_tray::{Event, Kind, Look, MenuItem, Status, Tray};
-use std::sync::Arc;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 
 type Pixmaps = maprisma_kit_tray::Pixmaps;
 mod icon;
@@ -115,7 +114,6 @@ impl State {
         status_text(&self.running, self.pending.map(|p| p.0))
     }
 }
-type Shared = Arc<Mutex<State>>;
 const BUS_NAME: &str = "com.maprisma.Control.Tray";
 /// The drawn icons for the colours and running state they were drawn for: drawn again only
 /// when either changes (the poll runs every 2 s).
@@ -178,8 +176,8 @@ fn action_of(event: Event, menu: &model::Item) -> Option<Action> {
 }
 type PendingState = Option<(Pending, std::time::Instant)>;
 /// Runs a menu action. Its blocking parts (starting, stopping, the test folder, saving the
-/// language) run off the runtime thread.
-async fn apply_action<F>(state: &Shared, action: Action, run: F)
+/// language) run off the runtime thread, so the tray keeps answering D-Bus meanwhile.
+async fn apply_action<F>(state: &mut State, action: Action, run: F)
 where
     F: FnOnce(Action, Option<Running>, PendingState) -> PendingState + Send + 'static,
 {
@@ -187,20 +185,15 @@ where
         let error = off_runtime(move || i18n::set_language(index).err().map(|e| e.to_string()))
             .await
             .flatten();
-        state.lock().await.error = error.map(|error| trf("Could not save language: {0}", &[&error]));
+        state.error = error.map(|error| trf("Could not save language: {0}", &[&error]));
         return;
     }
-    // The state lock is not held while the action runs: D-Bus handlers keep answering.
-    let (running, pending) = {
-        let s = state.lock().await;
-        (s.running.clone(), s.pending)
-    };
-    let pending = off_runtime(move || run(action, running, pending)).await.unwrap_or(pending);
-    state.lock().await.pending = pending;
+    let (running, pending) = (state.running.clone(), state.pending);
+    state.pending = off_runtime(move || run(action, running, pending)).await.unwrap_or(pending);
 }
 async fn publish(
     tray: &Tray,
-    state: &Shared,
+    state: &mut State,
     icons: &mut Icons,
     action: Option<Action>,
     read_colors: bool,
@@ -209,26 +202,20 @@ async fn publish(
     let colors = if read_colors { Some(icon::colors(tray.connection()).await) } else { None };
     let fresh = action.is_some();
     let probe = off_runtime(move || probe(fresh)).await.unwrap_or_default();
-    let mut s = state.lock().await;
     if let Some(colors) = colors {
-        s.colors = colors;
+        state.colors = colors;
     }
-    s.refresh(&probe);
-    drop(s);
+    state.refresh(&probe);
     if let Some(action) = action {
         apply_action(state, action, |action, running, mut pending| {
             execute(action, &running, &mut pending);
             pending
         })
         .await;
+        state.menu = state.menu_for(&probe);
     }
-    let mut s = state.lock().await;
-    if action.is_some() {
-        s.menu = s.menu_for(&probe);
-    }
-    s.append_error();
-    let new = look(&s, icons);
-    drop(s);
+    state.append_error();
+    let new = look(state, icons);
     // Only what changed is signalled (menu, tooltip, icon, status, title).
     tray.update(|l| *l = new).await
 }
@@ -246,7 +233,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     initial.refresh(&off_runtime(|| probe(true)).await.unwrap_or_default());
     let mut icons = Icons::default();
     let first = look(&initial, &mut icons);
-    let state = Arc::new(Mutex::new(initial));
+    let mut state = initial;
     // One tray per session: a second one ends here.
     let Some((tray, mut events)) = maprisma_kit_tray::start(BUS_NAME, first).await? else {
         return Ok(());
@@ -266,17 +253,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let read_colors = polls == 0
                     || theme.changed()
                     || (!portal_signal && polls % COLORS_EVERY == 0);
-                publish(&tray, &state, &mut icons, None, read_colors).await?;
+                publish(&tray, &mut state, &mut icons, None, read_colors).await?;
                 polls = polls.wrapping_add(1);
             }
             Some(()) = portal_rx.recv() => {
                 while portal_rx.try_recv().is_ok() {}
-                publish(&tray, &state, &mut icons, None, true).await?;
+                publish(&tray, &mut state, &mut icons, None, true).await?;
             }
             Some(event) = events.recv() => {
-                let action = action_of(event, &state.lock().await.menu);
+                let action = action_of(event, &state.menu);
                 if let Some(action) = action {
-                    publish(&tray, &state, &mut icons, Some(action), true).await?;
+                    publish(&tray, &mut state, &mut icons, Some(action), true).await?;
                 }
             }
         }
@@ -312,30 +299,28 @@ mod tests {
         assert!(test_folder_stale(false, &run(Some("/r/a")), &run(None)), "recording ended");
         assert!(!test_folder_stale(false, &None, &None));
     }
-    /// D-Bus handlers lock the state: a slow action must not hold that lock meanwhile.
+    /// A slow action runs off the runtime thread: the tray's other work (D-Bus replies) goes on.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_slow_action_does_not_hold_the_state() {
-        let state = Arc::new(Mutex::new(State {
+    async fn a_slow_action_does_not_stall_the_tray() {
+        let mut state = State {
             colors: icon::choose(None, None),
             running: None,
             pending: None,
             menu: model::menu(&None, None, "", false, true),
             error: None,
-        }));
-        let action = tokio::spawn({
-            let state = state.clone();
-            async move {
-                apply_action(&state, Action::OpenFolder, |_, _, pending| {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    pending
-                })
-                .await;
+        };
+        let start = std::time::Instant::now();
+        let ((), other) = tokio::join!(
+            apply_action(&mut state, Action::OpenFolder, |_, _, pending| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                pending
+            }),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                start.elapsed()
             }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let free = tokio::time::timeout(std::time::Duration::from_millis(100), state.lock()).await.is_ok();
-        action.await.unwrap();
-        assert!(free, "the state stayed locked during the action");
+        );
+        assert!(other < std::time::Duration::from_millis(400), "the runtime was blocked by the action");
     }
     #[tokio::test(flavor = "current_thread")]
     async fn disk_work_runs_off_the_runtime_thread() {
@@ -366,6 +351,23 @@ mod tests {
         assert_eq!(action_of(Event::Activate { x: 0, y: 0 }, &ours), Some(Action::Activate));
         assert_eq!(action_of(Event::SecondaryActivate { x: 0, y: 0 }, &ours), Some(Action::StartOrStop));
         assert_eq!(action_of(Event::Scroll { delta: 1, orientation: "vertical".into() }, &ours), None);
+        assert_eq!(action_of(Event::MenuOpened(0), &ours), None);
+        assert_eq!(action_of(Event::MenuClosed(0), &ours), None);
+        assert_eq!(action_of(Event::Menu(100), &ours), Some(Action::Language(0)));
+        assert_eq!(action_of(Event::Menu(12), &ours), Some(Action::OpenFolder));
+        // While Maprisma runs (recording): window, stop, notes, folder.
+        let running = model::menu(&r, None, "", true, true);
+        assert_eq!(action_of(Event::Menu(6), &running), Some(Action::ToggleWindow));
+        assert_eq!(action_of(Event::Menu(7), &running), Some(Action::Stop));
+        assert_eq!(action_of(Event::Menu(11), &running), Some(Action::OpenNotes));
+        assert_eq!(action_of(Event::Menu(12), &running), Some(Action::OpenFolder));
+        assert_eq!(action_of(Event::Menu(8), &running), None);
+        assert!(menu_of(&running).find(6).unwrap().enabled);
+        // Starting or stopping: window and stop are shown but do nothing.
+        let busy = model::menu(&r, Some(Pending::Stopping), "", true, true);
+        assert!(!menu_of(&busy).find(7).unwrap().enabled);
+        assert_eq!(action_of(Event::Menu(6), &busy), None);
+        assert_eq!(action_of(Event::Menu(7), &busy), None);
     }
     #[test]
     fn the_look_draws_the_icons_and_shows_the_error_line() {
