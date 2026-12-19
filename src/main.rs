@@ -288,6 +288,7 @@ struct Control {
     shot: shot::Phase,
     shot_window: Option<window::Id>,
     corners: String, // Settings › Corners (corners.rs)
+    app_skin: String,
     skin: String,    // Settings › App skin (skin.rs)
     screenshot_key: bool,
     resize: window_size::Debounce,
@@ -349,9 +350,11 @@ impl Control {
     fn read_look(&mut self) -> Task<Message> {
         self.screenshot_key = i18n::setting("screenshot_key").as_deref() != Some("false");
         let corners = corners::normalize(&i18n::setting("corners").unwrap_or_default()).to_string();
-        let skin = skin::normalize(&i18n::setting(skin::KEY).unwrap_or_default()).to_string();
+        let app_skin = skin::normalize_app(i18n::setting(skin::KEY).as_deref()).to_string();
+        let skin = skin::resolve_app_skin(Some(&app_skin)).to_string();
         let restyle = corners != self.corners || skin != self.skin;
         self.corners = corners;
+        self.app_skin = app_skin;
         self.skin = skin;
         corners::set_current(&self.corners);
         // The desktop's colours and corners (Maprisma Theme can change them any time): checked
@@ -593,12 +596,12 @@ impl Control {
             ]
             .spacing(2)
             .into(),
-            choice(skin::label(&self.skin, tr), self.skin_open, Message::ToggleSkin),
+            choice(skin::label(&self.app_skin, tr), self.skin_open, Message::ToggleSkin),
         ));
         if self.skin_open {
-            for skin_id in skin::SKINS {
+            for skin_id in skin::APP_SKINS {
                 let name = skin::label(skin_id, tr);
-                let label = if self.skin == skin_id { format!("✓ {name}") } else { name };
+                let label = if self.app_skin == skin_id { format!("✓ {name}") } else { name };
                 let row_inner: Element<Message> = if let Some(st) = skin::style(skin_id) {
                     row![skin::swatch(st.accent, 10.0, skin::SwatchShape::Pill), text::body(label)]
                         .spacing(8)
@@ -995,7 +998,12 @@ impl cosmic::Application for Control {
                 return self.read_look();
             }
             Message::LookRefreshed(changed) => {
-                if changed && self.standalone {
+                let skin = skin::resolve_app_skin(Some(&self.app_skin)).to_string();
+                let skin_changed = skin != self.skin;
+                if skin_changed {
+                    self.skin = skin;
+                }
+                if (changed || skin_changed) && self.standalone {
                     return skin::set_app_theme(&self.skin, &self.corners);
                 }
             }
@@ -1094,8 +1102,8 @@ impl cosmic::Application for Control {
             }
             Message::Skin(choice) => {
                 self.skin_open = false;
-                let choice = skin::normalize(&choice);
-                let value = (choice != "native").then_some(choice);
+                let choice = skin::normalize_app(Some(&choice));
+                let value = (choice != skin::FOLLOW).then_some(choice);
                 self.error = i18n::set_optional_setting(skin::KEY, value).err().map(|error| error.to_string());
                 return self.read_look();
             }
